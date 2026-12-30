@@ -136,8 +136,10 @@
     margin-left: auto;
     display: flex;
     align-items: center;
-    gap: 10px;
-    max-width: 56%;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    gap: 8px;
+    max-width: 64%;
   }
 
   select.filter-select {
@@ -181,8 +183,17 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 12px;
+    gap: 10px;
     margin-bottom: 18px;
+    flex-wrap: wrap;
+  }
+
+  .card-head-left,
+  .card-head-right {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-shrink: 0;
   }
 
   mark.type-badge {
@@ -193,6 +204,34 @@
     padding: 4px 12px;
     border-radius: 8px;
     white-space: nowrap;
+  }
+
+  .wrong-pill {
+    font-size: 12.5px;
+    font-weight: 600;
+    padding: 4px 10px;
+    border-radius: 8px;
+    background: #fff3e6;
+    color: #b45309;
+    white-space: nowrap;
+  }
+
+  .wrong-pill.done {
+    background: var(--good-bg);
+    color: var(--good-text);
+  }
+
+  .rm-wrong-btn {
+    border: 1px solid var(--border-btn);
+    background: var(--surface);
+    color: var(--good-text);
+    padding: 4px 10px;
+    border-radius: 8px;
+    cursor: pointer;
+    font-size: 13px;
+    font-weight: 500;
+    white-space: nowrap;
+    transition: border-color 0.15s ease, background-color 0.15s ease;
   }
 
   .meta {
@@ -548,6 +587,13 @@
     text-align: center;
   }
 
+  .btn.subtle-danger {
+    margin-top: 8px;
+    color: var(--muted);
+    font-size: 13.5px;
+    padding: 8px 14px;
+  }
+
   /* Empty State */
   .empty-card {
     max-width: 560px;
@@ -732,6 +778,17 @@
       background: #fef3c7;
       color: #b45309;
     }
+
+    .rm-wrong-btn:hover {
+      border-color: var(--good-border);
+      background: var(--good-bg);
+    }
+
+    .btn.subtle-danger:hover {
+      border-color: var(--bad-border);
+      color: var(--bad-text);
+      background: var(--bad-bg);
+    }
   }
 
   /* Mobile Breakpoint */
@@ -840,6 +897,12 @@
       <button type="button" class="mode-btn" data-mode="4">背诵</button>
     </div>
     <div class="filters">
+      <select id="wrong-rule-select" class="filter-select" aria-label="错题移出规则" hidden>
+        <option value="3">连对 3 次移出</option>
+        <option value="2">连对 2 次移出</option>
+        <option value="5">连对 5 次移出</option>
+        <option value="0">不自动移出（仅手动）</option>
+      </select>
       <select id="type-select" class="filter-select" aria-label="题型">
         <option value="-1">全部题型 (755)</option>
         <option value="0">单选题 (450)</option>
@@ -880,19 +943,47 @@
 
   const qById = new Map(DATA.questions.map((q) => [q.id, q]));
 
+  function isCorrect(q, ans) {
+    return Boolean(q) && Boolean(ans) && ans === q.a;
+  }
+
   function loadState() {
-    const fallback = { m: 0, c: -1, t: -1, a: {}, f: {}, cur: {} };
+    const fallback = { m: 0, c: -1, t: -1, a: {}, f: {}, cur: {}, w: {}, wr: 3 };
     try {
       const raw = localStorage.getItem(STORAGE_KEY);
       if (!raw) return fallback;
       const parsed = JSON.parse(raw);
+      const a = parsed.a && typeof parsed.a === "object" ? parsed.a : {};
+      let w = {};
+      if (parsed.w && typeof parsed.w === "object") {
+        for (const [k, v] of Object.entries(parsed.w)) {
+          if (v && typeof v === "object") {
+            w[k] = {
+              e: Math.max(1, Number(v.e) || 1),
+              s: Math.max(0, Number(v.s) || 0),
+            };
+          }
+        }
+      } else {
+        // Migrate existing wrong answers from v1 state.a into persistent wrong book
+        for (const [k, ans] of Object.entries(a)) {
+          const q = qById.get(Number(k));
+          if (q && ans && !isCorrect(q, ans)) {
+            w[k] = { e: 1, s: 0 };
+          }
+        }
+      }
+      const allowedWr = [0, 2, 3, 5];
+      const wr = allowedWr.includes(parsed.wr) ? parsed.wr : 3;
       return {
         m: Number.isInteger(parsed.m) && parsed.m >= 0 && parsed.m <= 4 ? parsed.m : 0,
         c: Number.isInteger(parsed.c) ? parsed.c : -1,
         t: Number.isInteger(parsed.t) ? parsed.t : -1,
-        a: parsed.a && typeof parsed.a === "object" ? parsed.a : {},
+        a,
         f: parsed.f && typeof parsed.f === "object" ? parsed.f : {},
         cur: parsed.cur && typeof parsed.cur === "object" ? parsed.cur : {},
+        w,
+        wr,
       };
     } catch {
       return fallback;
@@ -910,18 +1001,24 @@
   }
 
   // Runtime transient state
-  let list = [];          // active list of question IDs for current mode/scope
-  let idx = 0;            // current index inside list
-  let pendingPick = "";   // unsubmitted multi-choice selection
-  let redoMode = false;   // temporarily re-answering a previously answered question
-  let bookHidden = false; // recitation collapse state
-  let sheetOpen = true;   // answer sheet <details> open state
+  let list = [];                // active list of question IDs for current mode/scope
+  let idx = 0;                  // current index inside list
+  let pendingPick = "";         // unsubmitted multi-choice selection
+  let redoMode = false;         // temporarily re-answering a previously answered question
+  let bookHidden = false;       // recitation collapse state
+  let sheetOpen = true;         // answer sheet <details> open state
+  let wrongRoundAns = {};       // fresh per-round answers when practicing in 错题 mode
+  let roundMeta = {};           // display snapshot for items answered in current wrong round
+  let graduatedInRound = new Set(); // items that reached streak target during current round
+  let dialogMode = "reset-progress";
 
   const appEl = document.getElementById("app");
   const chapSelect = document.getElementById("chap-select");
   const typeSelect = document.getElementById("type-select");
+  const wrongRuleSelect = document.getElementById("wrong-rule-select");
   const kbHint = document.getElementById("kb-hint");
   const resetDialog = document.getElementById("reset-dialog");
+  const resetTitle = document.getElementById("reset-title");
   const resetDesc = document.getElementById("reset-desc");
   const modeButtons = Array.from(document.querySelectorAll(".mode-btn"));
 
@@ -941,10 +1038,6 @@
 
   function scopeKey() {
     return `${state.m}:${state.c}:${state.t}`;
-  }
-
-  function isCorrect(q, ans) {
-    return Boolean(ans) && ans === q.a;
   }
 
   function formatAnswerDisplay(q, ans) {
@@ -970,6 +1063,18 @@
       .map((q) => q.id);
   }
 
+  function pruneGraduatedWrong() {
+    if (state.wr <= 0) return;
+    let changed = false;
+    for (const [id, rec] of Object.entries(state.w)) {
+      if (rec && rec.s >= state.wr) {
+        delete state.w[id];
+        changed = true;
+      }
+    }
+    if (changed) saveState();
+  }
+
   function rebuildList(preserveCursor = true) {
     const base = getBaseScopeIds();
     if (state.m === 0) {
@@ -977,10 +1082,11 @@
     } else if (state.m === 1) {
       list = shuffleIds(base);
     } else if (state.m === 2) {
-      list = base.filter((id) => {
-        const ans = state.a[id];
-        return ans && !isCorrect(qById.get(id), ans);
-      });
+      pruneGraduatedWrong();
+      wrongRoundAns = {};
+      roundMeta = {};
+      graduatedInRound.clear();
+      list = base.filter((id) => Boolean(state.w[id]));
     } else if (state.m === 3) {
       list = base.filter((id) => Boolean(state.f[id]));
     } else {
@@ -997,6 +1103,12 @@
     redoMode = false;
   }
 
+  function restartWrongRound() {
+    if (state.m !== 2) return;
+    rebuildList(false);
+    render();
+  }
+
   function setCursor(newIdx) {
     if (!list.length) return;
     idx = Math.min(Math.max(0, newIdx), list.length - 1);
@@ -1010,9 +1122,14 @@
   }
 
   function syncToolbar() {
+    const wrongCnt = getBaseScopeIds().filter((id) => Boolean(state.w[id])).length;
     for (const btn of modeButtons) {
-      const active = Number(btn.dataset.mode) === state.m;
+      const mVal = Number(btn.dataset.mode);
+      const active = mVal === state.m;
       btn.classList.toggle("active", active);
+      if (mVal === 2) {
+        btn.textContent = wrongCnt > 0 ? `错题 (${wrongCnt})` : "错题";
+      }
       if (active) {
         btn.setAttribute("aria-current", "page");
       } else {
@@ -1021,7 +1138,9 @@
     }
     chapSelect.value = String(state.c);
     typeSelect.value = String(state.t);
+    wrongRuleSelect.value = String(state.wr);
     typeSelect.hidden = state.m === 4;
+    wrongRuleSelect.hidden = state.m !== 2;
   }
 
   function escapeText(str) {
@@ -1107,12 +1226,29 @@
     }
 
     kbHint.hidden = false;
+    const isWrongMode = state.m === 2;
     const qid = list[idx];
     const q = qById.get(qid);
-    const savedAns = state.a[qid] || "";
+    const savedAns = isWrongMode ? (wrongRoundAns[qid] || "") : (state.a[qid] || "");
     const graded = Boolean(savedAns) && !redoMode;
     const isFav = Boolean(state.f[qid]);
     const chName = DATA.chapters[q.c].name;
+
+    // Wrong-book mastery pill & manual remove button in 错题 mode
+    let wrongPillHtml = "";
+    let rmWrongHtml = "";
+    if (isWrongMode) {
+      const wRec = state.w[qid] || roundMeta[qid] || { e: 1, s: 0 };
+      const isGraduated = graduatedInRound.has(qid) || !state.w[qid];
+      if (isGraduated && state.wr > 0) {
+        wrongPillHtml = `<span class="wrong-pill done">已连对 ${wRec.s}/${state.wr} · 下轮移出</span>`;
+      } else if (state.wr > 0) {
+        wrongPillHtml = `<span class="wrong-pill">错 ${wRec.e} 次 · 连对 ${wRec.s}/${state.wr}</span>`;
+      } else {
+        wrongPillHtml = `<span class="wrong-pill">错 ${wRec.e} 次 · 连对 ${wRec.s} 次</span>`;
+      }
+      rmWrongHtml = `<button type="button" class="rm-wrong-btn" data-action="remove-wrong">✓ 移出错题</button>`;
+    }
 
     // Build options HTML
     let optsHtml = "";
@@ -1143,9 +1279,24 @@
       const ok = isCorrect(q, savedAns);
       const ansDisp = formatAnswerDisplay(q, q.a);
       const pickDisp = formatAnswerDisplay(q, savedAns);
+      let extraInfo = "";
+      if (isWrongMode) {
+        const wRec = state.w[qid] || roundMeta[qid] || { e: 1, s: 0 };
+        if (ok) {
+          if (state.wr === 0) {
+            extraInfo = `　·　已连对 ${wRec.s} 次（当前不自动移出）`;
+          } else if (graduatedInRound.has(qid) || wRec.s >= state.wr) {
+            extraInfo = `　·　已连对 ${wRec.s}/${state.wr} 次达标（下轮自动移出）`;
+          } else {
+            extraInfo = `　·　巩固进度：连对 ${wRec.s}/${state.wr} 次`;
+          }
+        } else {
+          extraInfo = `　·　累计错 ${wRec.e} 次（连对归零）`;
+        }
+      }
       const msgText = ok
-        ? `回答正确　${escapeText(ansDisp)}`
-        : `你选了 ${escapeText(pickDisp)}，正确答案为　${escapeText(ansDisp)}`;
+        ? `回答正确　${escapeText(ansDisp)}${extraInfo}`
+        : `你选了 ${escapeText(pickDisp)}，正确答案为　${escapeText(ansDisp)}${extraInfo}`;
       feedbackHtml +=
         `<div class="msg ${ok ? "good" : "bad"}" role="status">` +
         `<span>${msgText}</span>` +
@@ -1169,9 +1320,9 @@
     if (hasPendingSubmit) {
       rightLabel = "提交答案";
       rightAction = "submit";
-    } else if (state.m === 2 && isLast) {
-      rightLabel = "更新错题";
-      rightAction = "refresh-wrong";
+    } else if (isWrongMode && isLast) {
+      rightLabel = "再来一轮 ↻";
+      rightAction = "restart-wrong-round";
     } else if (isLast) {
       rightLabel = "回到开头";
       rightAction = "next";
@@ -1180,8 +1331,8 @@
     let centerHtml = "";
     if (!graded && q.t === 1) {
       centerHtml = `<small>可多选</small>`;
-    } else if (state.m === 2 && !isLast) {
-      centerHtml = `<button type="button" class="btn btn-sm" data-action="refresh-wrong">更新错题</button>`;
+    } else if (isWrongMode && !isLast) {
+      centerHtml = `<button type="button" class="btn btn-sm" data-action="restart-wrong-round">再来一轮 ↻</button>`;
     }
 
     // Sidebar stats across active list
@@ -1191,7 +1342,7 @@
     for (let i = 0; i < list.length; i++) {
       const id = list[i];
       const itemQ = qById.get(id);
-      const ans = state.a[id];
+      const ans = isWrongMode ? wrongRoundAns[id] : state.a[id];
       let gCls = "";
       if (ans) {
         if (isCorrect(itemQ, ans)) {
@@ -1211,13 +1362,18 @@
     const unansCnt = list.length - answeredCnt;
     const accStr = answeredCnt > 0 ? ` · 正确率 ${Math.round((goodCnt / answeredCnt) * 100)}%` : "";
 
+    const sidebarBtnsHtml = isWrongMode
+      ? `<button type="button" class="btn primary full-btn" data-action="restart-wrong-round">再来一轮（重刷错题）</button>` +
+        `<button type="button" class="btn subtle-danger full-btn" data-action="open-clear-wrong">清空当前错题本</button>`
+      : `<button type="button" class="btn full-btn" data-action="open-reset">重新练习</button>`;
+
     appEl.innerHTML =
       `<article class="workspace">` +
       `<section class="card quiz-card">` +
       `<div class="card-head">` +
-      `<mark class="type-badge">${TYPE_NAMES[q.t]}</mark>` +
+      `<div class="card-head-left"><mark class="type-badge">${TYPE_NAMES[q.t]}</mark>${wrongPillHtml}</div>` +
       `<small class="meta">${escapeText(chName)} · ${idx + 1} / ${list.length}</small>` +
-      `<button type="button" class="fav-btn" data-action="toggle-fav" aria-pressed="${isFav ? "true" : "false"}">${isFav ? "★ 已收藏" : "☆ 收藏"}</button>` +
+      `<div class="card-head-right">${rmWrongHtml}<button type="button" class="fav-btn" data-action="toggle-fav" aria-pressed="${isFav ? "true" : "false"}">${isFav ? "★ 已收藏" : "☆ 收藏"}</button></div>` +
       `</div>` +
       `<h2 class="stem">${q.q}</h2>` +
       `<div class="opts">${optsHtml}</div>` +
@@ -1229,15 +1385,15 @@
       `</footer>` +
       `</section>` +
       `<aside class="card sidebar">` +
-      `<div class="prog-head"><b>练习进度</b><b class="prog-num">${answeredCnt} / ${list.length}</b></div>` +
-      `<progress class="prog-bar" value="${answeredCnt}" max="${list.length}" aria-label="练习进度"></progress>` +
+      `<div class="prog-head"><b>${isWrongMode ? "本轮巩固" : "练习进度"}</b><b class="prog-num">${answeredCnt} / ${list.length}</b></div>` +
+      `<progress class="prog-bar" value="${answeredCnt}" max="${list.length}" aria-label="${isWrongMode ? "本轮巩固进度" : "练习进度"}"></progress>` +
       `<div class="stats"><span>答对 ${goodCnt}</span><span>答错 ${badCnt}</span><span>未答 ${unansCnt}</span></div>` +
       (accStr ? `<div class="stats" style="margin-top:-10px;"><span class="acc">${accStr.slice(3)}</span></div>` : "") +
       `<details class="sheet-box"${sheetOpen ? " open" : ""}>` +
       `<summary>答题卡</summary>` +
       `<div class="grid" id="answer-grid">${gridHtml}</div>` +
       `</details>` +
-      `<button type="button" class="btn full-btn" data-action="open-reset">重新练习</button>` +
+      sidebarBtnsHtml +
       `</aside>` +
       `</article>`;
 
@@ -1264,13 +1420,54 @@
     }
   }
 
+  function recordAttempt(qid, picked) {
+    const q = qById.get(qid);
+    const inWrongMode = state.m === 2;
+    state.a[qid] = picked;
+    if (inWrongMode) {
+      wrongRoundAns[qid] = picked;
+    }
+
+    const ok = isCorrect(q, picked);
+    if (!ok) {
+      const rec = state.w[qid] || { e: 0, s: 0 };
+      rec.e = (rec.e || 0) + 1;
+      rec.s = 0;
+      state.w[qid] = rec;
+      graduatedInRound.delete(qid);
+      if (inWrongMode) {
+        roundMeta[qid] = { e: rec.e, s: 0, done: false };
+      }
+    } else {
+      if (state.w[qid]) {
+        state.w[qid].s = (state.w[qid].s || 0) + 1;
+        const e = state.w[qid].e || 1;
+        const s = state.w[qid].s;
+        if (state.wr > 0 && s >= state.wr) {
+          delete state.w[qid];
+          if (inWrongMode) {
+            graduatedInRound.add(qid);
+            roundMeta[qid] = { e, s, done: true };
+          }
+        } else if (inWrongMode) {
+          roundMeta[qid] = { e, s, done: false };
+        }
+      }
+    }
+    redoMode = false;
+    pendingPick = "";
+    saveState();
+    render();
+  }
+
   function chooseOption(letter) {
     if (state.m === 4 || !list.length) return;
     const qid = list[idx];
     const q = qById.get(qid);
     const optIdx = LETTERS.indexOf(letter);
     if (optIdx < 0 || optIdx >= q.o.length) return;
-    const graded = Boolean(state.a[qid]) && !redoMode;
+    const curAns = state.m === 2 ? wrongRoundAns[qid] : state.a[qid];
+    const graded = Boolean(curAns) && !redoMode;
     if (graded) return;
 
     if (q.t === 1) {
@@ -1282,11 +1479,7 @@
       render();
     } else {
       // Single-choice / True-False immediate grading
-      state.a[qid] = letter;
-      redoMode = false;
-      pendingPick = "";
-      saveState();
-      render();
+      recordAttempt(qid, letter);
     }
   }
 
@@ -1295,9 +1488,20 @@
     const qid = list[idx];
     const q = qById.get(qid);
     if (q.t !== 1 || !pendingPick) return;
-    state.a[qid] = pendingPick;
-    redoMode = false;
+    recordAttempt(qid, pendingPick);
+  }
+
+  function removeCurrentWrong() {
+    if (state.m !== 2 || !list.length) return;
+    const qid = list[idx];
+    delete state.w[qid];
+    delete wrongRoundAns[qid];
+    delete roundMeta[qid];
+    graduatedInRound.delete(qid);
+    list.splice(idx, 1);
+    if (idx >= list.length) idx = Math.max(0, list.length - 1);
     pendingPick = "";
+    redoMode = false;
     saveState();
     render();
   }
@@ -1330,9 +1534,16 @@
     render();
   }
 
-  function openResetModal() {
+  function openResetModal(mode = "reset-progress") {
+    dialogMode = mode;
     const scopeLabel = state.c === -1 ? "当前筛选范围" : DATA.chapters[state.c].name;
-    resetDesc.textContent = `清除「${scopeLabel}」的作答记录并重新练习？收藏会保留。`;
+    if (mode === "clear-wrong") {
+      resetTitle.textContent = "清空错题本";
+      resetDesc.textContent = `确认清空「${scopeLabel}」的全部错题记录？收藏与普通练习进度会保留。`;
+    } else {
+      resetTitle.textContent = "重新练习";
+      resetDesc.textContent = `清除「${scopeLabel}」的作答记录并重新练习？收藏与错题本会保留。`;
+    }
     resetDialog.showModal();
   }
 
@@ -1362,6 +1573,12 @@
     render();
   });
 
+  wrongRuleSelect.addEventListener("change", () => {
+    state.wr = Number(wrongRuleSelect.value);
+    saveState();
+    render();
+  });
+
   appEl.addEventListener("click", (event) => {
     const target = event.target.closest("button");
     if (!target) return;
@@ -1388,16 +1605,19 @@
       render();
     } else if (action === "toggle-fav") {
       toggleFavorite();
-    } else if (action === "refresh-wrong") {
-      rebuildList(false);
-      render();
+    } else if (action === "remove-wrong") {
+      removeCurrentWrong();
+    } else if (action === "restart-wrong-round") {
+      restartWrongRound();
     } else if (action === "go-practice") {
       state.m = 0;
       saveState();
       rebuildList(true);
       render();
     } else if (action === "open-reset") {
-      openResetModal();
+      openResetModal("reset-progress");
+    } else if (action === "open-clear-wrong") {
+      openResetModal("clear-wrong");
     } else if (action === "toggle-book-all") {
       bookHidden = !bookHidden;
       const cards = appEl.querySelectorAll("details.kp-card");
@@ -1446,6 +1666,15 @@
   resetDialog.addEventListener("close", () => {
     if (resetDialog.returnValue !== "confirm") return;
     const scopeIds = getBaseScopeIds();
+    if (dialogMode === "clear-wrong") {
+      for (const id of scopeIds) {
+        delete state.w[id];
+      }
+      saveState();
+      rebuildList(false);
+      render();
+      return;
+    }
     for (const id of scopeIds) {
       delete state.a[id];
     }
@@ -1482,13 +1711,13 @@
     if (key === "Enter") {
       const qid = list[idx];
       const q = qById.get(qid);
-      const graded = Boolean(state.a[qid]) && !redoMode;
+      const curAns = state.m === 2 ? wrongRoundAns[qid] : state.a[qid];
+      const graded = Boolean(curAns) && !redoMode;
       event.preventDefault();
       if (!graded && q.t === 1 && pendingPick.length > 0) {
         submitMulti();
       } else if (state.m === 2 && idx >= list.length - 1) {
-        rebuildList(false);
-        render();
+        restartWrongRound();
       } else {
         goNext();
       }
